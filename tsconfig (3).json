@@ -1,0 +1,108 @@
+import React, { useState, useEffect } from "react";
+import type { SavedLocation } from "../types";
+
+const API_BASE = import.meta.env.VITE_API_BASE ?? "";
+const VAPID_PUB = import.meta.env.VITE_VAPID_PUBLIC_KEY ?? "";
+
+interface Props {
+  active: SavedLocation | null;
+}
+
+type SubState = "unsupported" | "denied" | "unsubscribed" | "pending" | "subscribed";
+
+export function PushButton({ active }: Props) {
+  const [state, setState] = useState<SubState>("unsubscribed");
+  const [subId, setSubId] = useState<string | null>(() => localStorage.getItem("push:id"));
+
+  // Check current permission
+  useEffect(() => {
+    if (!("Notification" in window) || !("serviceWorker" in navigator)) {
+      setState("unsupported");
+      return;
+    }
+    if (Notification.permission === "denied") { setState("denied"); return; }
+    if (subId) setState("subscribed");
+  }, [subId]);
+
+  async function subscribe() {
+    if (!VAPID_PUB) {
+      alert("VAPID_PUBLIC_KEY not configured. Set VITE_VAPID_PUBLIC_KEY in .env");
+      return;
+    }
+    setState("pending");
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") { setState("denied"); return; }
+
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(VAPID_PUB),
+      });
+
+      const res = await fetch(`${API_BASE}/api/push/subscribe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subscription: sub.toJSON(),
+          lat: active?.lat,
+          lon: active?.lon,
+          thresholds: [35, 50],
+        }),
+      });
+      const data = await res.json() as { ok: boolean; id: string };
+      if (data.ok) {
+        localStorage.setItem("push:id", data.id);
+        setSubId(data.id);
+        setState("subscribed");
+      }
+    } catch (e) {
+      console.error(e);
+      setState("unsubscribed");
+    }
+  }
+
+  async function unsubscribe() {
+    if (!subId) return;
+    try {
+      await fetch(`${API_BASE}/api/push/unsubscribe`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: subId }),
+      });
+      localStorage.removeItem("push:id");
+      setSubId(null);
+      setState("unsubscribed");
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  if (state === "unsupported") return null;
+
+  return (
+    <div className="push-wrap">
+      {state === "denied" && (
+        <div className="push-denied">🔕 Notifications blocked in browser settings</div>
+      )}
+      {state === "subscribed" && (
+        <button className="push-btn subscribed" onClick={unsubscribe}>
+          🔔 Alerts on — tap to disable
+        </button>
+      )}
+      {(state === "unsubscribed" || state === "pending") && (
+        <button className="push-btn" onClick={subscribe} disabled={state === "pending"}>
+          {state === "pending" ? "…" : "🔕 Enable aurora alerts"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+// Convert URL-safe base64 VAPID key → Uint8Array
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = "=".repeat((4 - base64String.length % 4) % 4);
+  const base64  = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  return Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+}

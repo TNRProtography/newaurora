@@ -1,0 +1,58 @@
+import React, { useState } from "react";
+import type { TonightPoint } from "../types";
+
+interface Props {
+  tonight: TonightPoint[];
+}
+
+function scoreColor(s: number): string {
+  if (s >= 80) return "#a78bfa";
+  if (s >= 50) return "#60a5fa";
+  if (s >= 35) return "#34d399";
+  if (s >= 20) return "#fbbf24";
+  return "#374151";
+}
+
+export function TonightTimeline({ tonight }: Props) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (!tonight?.length) return null;
+
+  const max = Math.max(...tonight.map(p => p.predicted_score), 1);
+
+  return (
+    <div className="panel panel-tonight">
+      <div className="panel-header" onClick={() => setExpanded(e => !e)} style={{ cursor: "pointer" }}>
+        <span>🌙 Tonight forecast <span className="low-conf-tag">low confidence</span></span>
+        <span className="expand-toggle">{expanded ? "▲" : "▼"}</span>
+      </div>
+
+      {expanded && (
+        <div className="tonight-wrap">
+          <div className="tonight-note">
+            Persistence extrapolation only. Treat as rough guide, not a forecast.
+          </div>
+          <div className="tonight-bars">
+            {tonight.map((pt, i) => {
+              const h = Math.max(4, (pt.predicted_score / max) * 80);
+              const color = scoreColor(pt.predicted_score);
+              return (
+                <div key={i} className="tonight-col">
+                  <span className="tonight-score" style={{ color }}>{pt.predicted_score}</span>
+                  <div className="tonight-bar-wrap">
+                    <div
+                      className="tonight-bar"
+                      style={{ height: `${h}px`, background: color }}
+                      title={`${pt.hour_local}: ${pt.predicted_score}`}
+                    />
+                  </div>
+                  <span className="tonight-time">{pt.hour_local}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

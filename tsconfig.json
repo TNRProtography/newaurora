@@ -1,0 +1,169 @@
+/**
+ * Web Push (VAPID) handler
+ *
+ * Uses the Web Push Protocol with VAPID authentication.
+ * Implemented with the Web Crypto API (available in Cloudflare Workers).
+ *
+ * VAPID keys must be set as Worker secrets:
+ *   wrangler secret put VAPID_PUBLIC_KEY
+ *   wrangler secret put VAPID_PRIVATE_KEY
+ *   wrangler secret put VAPID_SUBJECT   (e.g. mailto:you@example.com)
+ *
+ * Generate keys (run once locally):
+ *   node -e "
+ *     const crypto = require('crypto');
+ *     const keys = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+ *     const pub = keys.publicKey.export({ type:'spki', format:'der' });
+ *     const priv = keys.privateKey.export({ type:'pkcs8', format:'der' });
+ *     console.log('PUBLIC:', Buffer.from(pub).slice(-65).toString('base64url'));
+ *     console.log('PRIVATE:', Buffer.from(priv).slice(-32).toString('base64url'));
+ *   "
+ *
+ * Or use web-push npm package locally to generate:
+ *   npx web-push generate-vapid-keys
+ */
+
+import type { Env } from "./index";
+
+export interface PushSubscription {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+}
+
+const SUBS_KEY = "push:subscriptions";
+
+// ─── Subscribe ────────────────────────────────────────────────────
+export async function handlePushSubscribe(
+  body: { subscription: PushSubscription; lat?: number; lon?: number; thresholds?: number[] },
+  env: Env
+): Promise<{ ok: boolean; id: string }> {
+  const id = crypto.randomUUID();
+
+  let subs: Record<string, any> = {};
+  try {
+    subs = (await env.AURORA_KV.get(SUBS_KEY, "json")) ?? {};
+  } catch { /* empty */ }
+
+  subs[id] = {
+    subscription: body.subscription,
+    lat: body.lat,
+    lon: body.lon,
+    thresholds: body.thresholds ?? [35, 50],
+    lastNotified: null,
+    lastLevel: 0,
+  };
+
+  await env.AURORA_KV.put(SUBS_KEY, JSON.stringify(subs), {
+    expirationTtl: 86400 * 30
+  });
+
+  return { ok: true, id };
+}
+
+// ─── Unsubscribe ──────────────────────────────────────────────────
+export async function handlePushUnsubscribe(
+  body: { id: string },
+  env: Env
+): Promise<{ ok: boolean }> {
+  let subs: Record<string, any> = {};
+  try {
+    subs = (await env.AURORA_KV.get(SUBS_KEY, "json")) ?? {};
+  } catch { /* empty */ }
+
+  delete subs[body.id];
+  await env.AURORA_KV.put(SUBS_KEY, JSON.stringify(subs), { expirationTtl: 86400 * 30 });
+
+  return { ok: true };
+}
+
+// ─── Send Web Push ────────────────────────────────────────────────
+/**
+ * Minimal VAPID-authenticated Web Push.
+ * Uses the Cloudflare Workers Web Crypto API.
+ *
+ * Note: This implementation sends unencrypted payload for simplicity.
+ * For production use, implement RFC 8291 (Web Push Encryption).
+ * The notification data is low-sensitivity (aurora score), so this
+ * is acceptable for MVP, but add encryption for production.
+ */
+export async function sendWebPush(
+  sub: PushSubscription,
+  payload: { title: string; body: string; score: number },
+  env: Env
+): Promise<void> {
+  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) {
+    console.warn("[push] VAPID keys not configured, skipping");
+    return;
+  }
+
+  const audience = new URL(sub.endpoint).origin;
+  const expiration = Math.floor(Date.now() / 1000) + 12 * 3600;
+
+  // Build VAPID JWT header + claims
+  const header = b64url(JSON.stringify({ typ: "JWT", alg: "ES256" }));
+  const claims = b64url(JSON.stringify({
+    aud: audience,
+    exp: expiration,
+    sub: env.VAPID_SUBJECT ?? "mailto:example@example.com",
+  }));
+
+  const sigInput = `${header}.${claims}`;
+
+  // Import VAPID private key
+  const privKeyBytes = base64urlToBytes(env.VAPID_PRIVATE_KEY);
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    privKeyBytes,
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"]
+  );
+
+  const sig = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    cryptoKey,
+    new TextEncoder().encode(sigInput)
+  );
+
+  const jwt = `${sigInput}.${bytesToBase64url(sig)}`;
+
+  const authHeader = `vapid t=${jwt}, k=${env.VAPID_PUBLIC_KEY}`;
+
+  // Simple plaintext push (no body encryption — see note above)
+  const body = JSON.stringify(payload);
+
+  const res = await fetch(sub.endpoint, {
+    method: "POST",
+    headers: {
+      "Authorization": authHeader,
+      "Content-Type": "application/json",
+      "TTL": "3600",
+    },
+    body,
+  });
+
+  if (!res.ok) {
+    console.error(`[push] Push failed: ${res.status} ${await res.text()}`);
+  }
+}
+
+// ─── Base64url helpers ────────────────────────────────────────────
+function b64url(str: string): string {
+  return btoa(str).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+}
+
+function base64urlToBytes(str: string): Uint8Array {
+  const base64 = str.replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(base64);
+  return Uint8Array.from(bin, c => c.charCodeAt(0));
+}
+
+function bytesToBase64url(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  bytes.forEach(b => { bin += String.fromCharCode(b); });
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+}

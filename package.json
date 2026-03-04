@@ -1,0 +1,207 @@
+/**
+ * Forecast handler — assembles all pieces into the forecast JSON.
+ *
+ * Also generates a simple 12-hour "tonight" timeline using
+ * persistence + driver trend extrapolation (marked low-confidence).
+ */
+
+import type { Env } from "./index";
+import { fetchSolarWind, type SolarWindSnapshot } from "./solarwind";
+import { getDriverState, type DriverState, type HistoryPoint } from "./driver";
+import {
+  geoToMlat, ovalMlat, baseVisibility, solarAltitude,
+  darknessFactor, fetchWeather, statusLabel,
+  type WeatherData,
+} from "./visibility";
+
+export interface ForecastResponse {
+  // Location
+  lat: number;
+  lon: number;
+  mlat: number;
+  mlat_note: string;
+
+  // Driver
+  driver_score: number;
+  driver_raw: number;
+  newell: number;
+  trend: DriverState["trend"];
+
+  // Visibility
+  aurora_score: number;
+  status: string;
+  vis: { camera: number; phone: number; eye: number };
+
+  // Environmental
+  solar_altitude: number;
+  darkness_factor: number;
+  cloud_cover: number;
+  cloud_factor: number;
+
+  // Solar wind
+  sw: Pick<SolarWindSnapshot, "bx" | "by" | "bz" | "bt" | "v" | "np" | "source" | "timestamp" | "stale">;
+
+  // History for chart (last 3h)
+  history: HistoryPoint[];
+
+  // 12h tonight forecast (low confidence)
+  tonight: TonightPoint[];
+
+  // Meta
+  fetched_at: string;
+  data_fresh: boolean;
+  confidence: "high" | "medium" | "low";
+}
+
+export interface TonightPoint {
+  ts: string;        // ISO
+  hour_local: string; // e.g. "22:00"
+  predicted_score: number;
+  confidence: "low";
+}
+
+/** Build 12h tonight timeline using simple extrapolation */
+function buildTonightForecast(
+  driverScore: number,
+  trend: DriverState["trend"],
+  lat: number,
+  lon: number,
+  weather: WeatherData,
+): TonightPoint[] {
+  const now = Date.now();
+  const points: TonightPoint[] = [];
+
+  // Trend rate: +5/h, 0, -3/h — very rough persistence
+  const trendRate = trend === "Rising" ? 5 : trend === "Falling" ? -3 : 0;
+
+  for (let h = 1; h <= 12; h++) {
+    const ts = new Date(now + h * 3600_000);
+
+    // Driver projection with decay toward 30 after 6h (persistence weakens)
+    const decayBase = 30;
+    const decay = Math.max(0, 1 - h / 12);
+    const projected = Math.max(0, Math.min(100,
+      driverScore * decay + decayBase * (1 - decay) + trendRate * Math.min(h, 3)
+    ));
+
+    const alt   = solarAltitude(lat, lon, ts);
+    const dark  = darknessFactor(alt);
+
+    const score = Math.round(projected * dark * weather.cloud_factor);
+
+    // Local time string (NZ-friendly — use UTC offset from lon)
+    const offsetH = Math.round(lon / 15);
+    const localH  = new Date(ts.getTime() + offsetH * 3600_000);
+    const hh = String(localH.getUTCHours()).padStart(2, "0");
+    const mm = "00";
+
+    points.push({
+      ts: ts.toISOString(),
+      hour_local: `${hh}:${mm}`,
+      predicted_score: score,
+      confidence: "low",
+    });
+  }
+
+  return points;
+}
+
+const SW_CACHE_KEY = "sw:latest";
+const SW_CACHE_TTL = 30; // seconds
+
+export async function handleForecast(
+  lat: number,
+  lon: number,
+  env: Env,
+  ctx: ExecutionContext
+): Promise<ForecastResponse> {
+  const now = new Date();
+
+  // ── 1. Solar wind (KV cache → live fetch) ──────────────────────
+  let snap: SolarWindSnapshot | null = null;
+  try {
+    const cached = await env.AURORA_KV.get(SW_CACHE_KEY, "json") as SolarWindSnapshot | null;
+    if (cached) {
+      const age = (Date.now() - new Date(cached.timestamp).getTime()) / 1000;
+      if (age < SW_CACHE_TTL) snap = cached;
+    }
+  } catch { /* ignore */ }
+
+  if (!snap) {
+    snap = await fetchSolarWind();
+    // cache in background
+    ctx.waitUntil(
+      env.AURORA_KV.put(SW_CACHE_KEY, JSON.stringify(snap), { expirationTtl: 120 })
+    );
+  }
+
+  const dataAge = (Date.now() - new Date(snap.timestamp).getTime()) / 1000;
+  const dataFresh = dataAge < 900; // 15 min
+  const confidence: ForecastResponse["confidence"] =
+    snap.source === "error" ? "low"
+    : !dataFresh             ? "low"
+    : snap.source === "ACE"  ? "medium"
+    : "high";
+
+  // ── 2. Driver state (EWMA, trend, history) ─────────────────────
+  const driver = await getDriverState(snap, env);
+
+  // ── 3. Location factors ────────────────────────────────────────
+  const mlat    = geoToMlat(lat, lon);
+  const omlat   = ovalMlat(driver.score);
+  const delta   = mlat - omlat;
+  const vis     = baseVisibility(delta, driver.score);
+  const sunAlt  = solarAltitude(lat, lon, now);
+  const dark    = darknessFactor(sunAlt);
+
+  // ── 4. Weather ─────────────────────────────────────────────────
+  const weather = await fetchWeather(lat, lon);
+
+  // ── 5. Final score ─────────────────────────────────────────────
+  const aurora_score = Math.round(driver.score * dark * weather.cloud_factor);
+
+  // ── 6. Tonight ─────────────────────────────────────────────────
+  const tonight = buildTonightForecast(driver.score, driver.trend, lat, lon, weather);
+
+  return {
+    lat, lon,
+    mlat: Math.round(mlat * 10) / 10,
+    mlat_note: "Estimated geomagnetic latitude (simplified dipole, ±5° accuracy)",
+
+    driver_score: driver.score,
+    driver_raw:   Math.round(snap.driver_raw),
+    newell:       Math.round(snap.newell),
+    trend:        driver.trend,
+
+    aurora_score,
+    status:       statusLabel(aurora_score),
+    vis: {
+      camera: Math.round(vis.camera * 100),
+      phone:  Math.round(vis.phone  * 100),
+      eye:    Math.round(vis.eye    * 100),
+    },
+
+    solar_altitude:  Math.round(sunAlt * 10) / 10,
+    darkness_factor: Math.round(dark * 100) / 100,
+    cloud_cover:     Math.round(weather.cloud_cover),
+    cloud_factor:    Math.round(weather.cloud_factor * 100) / 100,
+
+    sw: {
+      bx: Math.round(snap.bx * 10) / 10,
+      by: Math.round(snap.by * 10) / 10,
+      bz: Math.round(snap.bz * 10) / 10,
+      bt: Math.round(snap.bt * 10) / 10,
+      v:  Math.round(snap.v),
+      np: Math.round(snap.np * 10) / 10,
+      source:    snap.source,
+      timestamp: snap.timestamp,
+      stale:     snap.stale,
+    },
+
+    history:     driver.history,
+    tonight,
+    fetched_at:  now.toISOString(),
+    data_fresh:  dataFresh,
+    confidence,
+  };
+}

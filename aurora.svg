@@ -1,0 +1,113 @@
+import React, { useState, useEffect, useRef } from "react";
+import type { SavedLocation } from "../types";
+import { NZ_LOCATIONS } from "../types";
+import { useCitySearch } from "../hooks/useCitySearch";
+
+interface Props {
+  locations: SavedLocation[];
+  activeId: string;
+  onSelect: (id: string) => void;
+  onAdd: (loc: SavedLocation) => void;
+  onRemove: (id: string) => void;
+  onGeolocate: () => void;
+  geolocating: boolean;
+}
+
+export function LocationPicker({
+  locations, activeId, onSelect, onAdd, onRemove, onGeolocate, geolocating
+}: Props) {
+  const [open, setOpen]   = useState(false);
+  const [query, setQuery] = useState("");
+  const { results, searching, search, toSavedLocation } = useCitySearch();
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => search(query), 300);
+    return () => clearTimeout(t);
+  }, [query, search]);
+
+  const active = locations.find(l => l.id === activeId);
+
+  const isNZ = (id: string) => NZ_LOCATIONS.some(l => l.id === id);
+
+  return (
+    <div className="location-picker">
+      {/* Active location display / trigger */}
+      <button className="loc-active" onClick={() => setOpen(o => !o)}>
+        <span className="loc-pin">📍</span>
+        <span className="loc-name">{active?.name ?? "Select location"}</span>
+        <span className="loc-caret">{open ? "▲" : "▼"}</span>
+      </button>
+
+      {/* Dropdown */}
+      {open && (
+        <div className="loc-dropdown">
+          {/* Search box */}
+          <div className="loc-search-row">
+            <input
+              ref={inputRef}
+              className="loc-search-input"
+              placeholder="Search city…"
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              autoFocus
+            />
+            <button className="loc-geo-btn" onClick={onGeolocate} disabled={geolocating} title="Use my location">
+              {geolocating ? "…" : "🎯"}
+            </button>
+          </div>
+
+          {/* Search results */}
+          {query.length > 1 && (
+            <div className="loc-results">
+              {searching && <div className="loc-searching">Searching…</div>}
+              {results.map(r => (
+                <button
+                  key={r.id}
+                  className="loc-result-item"
+                  onClick={() => {
+                    const loc = toSavedLocation(r);
+                    onAdd(loc);
+                    setOpen(false);
+                    setQuery("");
+                  }}
+                >
+                  <span className="loc-result-name">{r.name}</span>
+                  <span className="loc-result-display">{r.display}</span>
+                </button>
+              ))}
+              {!searching && results.length === 0 && query.length > 2 && (
+                <div className="loc-no-results">No results</div>
+              )}
+            </div>
+          )}
+
+          {/* Saved locations list */}
+          <div className="loc-list">
+            <div className="loc-list-header">Saved locations</div>
+            {locations.map(loc => (
+              <div
+                key={loc.id}
+                className={`loc-item ${loc.id === activeId ? "active" : ""}`}
+              >
+                <button className="loc-item-btn" onClick={() => { onSelect(loc.id); setOpen(false); }}>
+                  {loc.name}
+                  <span className="loc-coords">
+                    {loc.lat.toFixed(2)}°, {loc.lon.toFixed(2)}°
+                  </span>
+                </button>
+                {!isNZ(loc.id) && (
+                  <button
+                    className="loc-remove"
+                    onClick={() => onRemove(loc.id)}
+                    title="Remove"
+                  >×</button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

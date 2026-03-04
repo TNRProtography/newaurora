@@ -1,0 +1,12 @@
+{
+  "name": "aurora-forecast",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev:worker":   "cd worker && npm run dev",
+    "dev:web":      "cd web && npm run dev",
+    "build:web":    "cd web && npm run build",
+    "deploy:worker":"cd worker && npm run deploy",
+    "install:all":  "cd worker && npm install && cd ../web && npm install"
+  }
+}

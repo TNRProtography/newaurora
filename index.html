@@ -1,0 +1,65 @@
+import React from "react";
+import type { ForecastData } from "../types";
+
+interface Props {
+  data: ForecastData;
+}
+
+function Bar({ value, max = 100, color }: { value: number; max?: number; color: string }) {
+  return (
+    <div className="env-bar-track">
+      <div className="env-bar-fill" style={{ width: `${(value / max) * 100}%`, background: color }} />
+    </div>
+  );
+}
+
+function darknessLabel(alt: number): string {
+  if (alt > -6) return "☀️ Daylight";
+  if (alt > -12) return "🌆 Twilight";
+  if (alt > -18) return "🌃 Nautical dark";
+  return "🌑 Astronomical dark";
+}
+
+export function EnvironmentPanel({ data }: Props) {
+  const dark      = data.darkness_factor;
+  const cloud     = data.cloud_cover;
+  const cloudFactor = data.cloud_factor;
+  const sunAlt    = data.solar_altitude;
+
+  const darkColor  = dark > 0.8 ? "#a78bfa" : dark > 0.5 ? "#818cf8" : "#6b7280";
+  const cloudColor = cloud < 30 ? "#4ade80" : cloud < 60 ? "#fbbf24" : "#f87171";
+
+  return (
+    <div className="panel">
+      <div className="panel-header">
+        <span>🌤️ Environment</span>
+      </div>
+
+      <div className="env-grid">
+        {/* Darkness */}
+        <div className="env-row">
+          <div className="env-label">
+            <span>Darkness</span>
+            <strong style={{ color: darkColor }}>{darknessLabel(sunAlt)}</strong>
+          </div>
+          <Bar value={dark * 100} color={darkColor} />
+          <div className="env-meta">
+            Sun altitude {sunAlt.toFixed(1)}° · factor {(dark * 100).toFixed(0)}%
+          </div>
+        </div>
+
+        {/* Cloud cover */}
+        <div className="env-row">
+          <div className="env-label">
+            <span>Cloud cover</span>
+            <strong style={{ color: cloudColor }}>{cloud}%</strong>
+          </div>
+          <Bar value={cloud} color={cloudColor} />
+          <div className="env-meta">
+            Visibility factor {(cloudFactor * 100).toFixed(0)}%
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
